@@ -2,7 +2,9 @@
 # pylint: disable=home-assistant-use-runtime-data  # Uses legacy hass.data[DOMAIN] pattern
 
 import asyncio
+import base64
 from collections.abc import Iterable
+import json
 from datetime import timedelta
 import logging
 from typing import Any, cast
@@ -71,6 +73,151 @@ def create_async_tplink_clientsession(hass: HomeAssistant) -> ClientSession:
     return async_create_clientsession(
         hass, verify_ssl=False, cookie_jar=get_cookie_jar()
     )
+
+
+def _credentials_from_tpap_hash(credentials_hash: str | None) -> Credentials | None:
+    """Recover account credentials from a stored TPAP credentials_hash.
+
+    The TPAP transport stores base64(json({"un": ..., "pwd": ...})) as its
+    credentials_hash. KLAP/AES hashes are one-way and do not decode, so this
+    returns None for them.
+    """
+    if not credentials_hash:
+        return None
+    try:
+        decoded = json.loads(base64.b64decode(credentials_hash.encode()).decode())
+        return Credentials(decoded["un"], decoded["pwd"])
+    except Exception:  # noqa: BLE001 - any non-TPAP hash simply does not decode
+        return None
+
+
+def _connection_method_changed(
+    old_params_dict: dict[str, Any] | None,
+    new_params: Device.ConnectionParameters,
+) -> bool:
+    """Return True only if the device now needs a different transport.
+
+    Compares the fields that select the transport rather than the raw dicts,
+    so a formatting difference in stored data never looks like a change (a
+    false positive would drop the stored login and force a reauth).
+    """
+    if not old_params_dict:
+        return True
+    try:
+        old = Device.ConnectionParameters.from_dict(old_params_dict)
+    except KasaException, TypeError, ValueError, LookupError:
+        return True
+
+    def key(p: Device.ConnectionParameters) -> tuple:
+        return (
+            p.device_family,
+            p.encryption_type,
+            p.login_version,
+            p.https,
+            p.http_port,
+        )
+
+    return key(old) != key(new_params)
+
+
+async def _async_self_repair_connection(
+    hass: HomeAssistant,
+    entry: TPLinkConfigEntry,
+    config: DeviceConfig,
+    credentials: Credentials | None,
+    original_error: KasaException,
+) -> Device:
+    """Recover when a device changed its connection method (e.g. KLAP -> TPAP).
+
+    Firmware updates can move a device to a different transport. The stored
+    connection parameters then fail forever, and because auto-discovery is
+    disabled in this integration nothing would ever refresh them. Ask the one
+    device how it wants to be spoken to now; if that changed, store it and
+    reconnect once. Raises ConfigEntryAuthFailed when the new transport needs
+    account credentials that are not available, so Home Assistant prompts for
+    them instead of retrying (repeated failed TPAP logins lock the device out).
+    """
+    host: str = entry.data[CONF_HOST]
+    not_ready = ConfigEntryNotReady(
+        translation_domain=DOMAIN,
+        translation_key="device_error",
+        translation_placeholders={"func": "connect", "exc": str(original_error)},
+    )
+    try:
+        discovered = await Discover.discover_single(
+            host,
+            discovery_timeout=DISCOVERY_TIMEOUT,
+            port=config.port_override,
+        )
+    except Exception as ex:  # noqa: BLE001 - device offline / unsupported: keep retrying
+        _LOGGER.debug("Self-repair discovery of %s failed: %s", host, ex)
+        raise not_ready from original_error
+    if discovered is None:
+        raise not_ready from original_error
+
+    new_params = discovered.config.connection_type
+    new_params_dict = new_params.to_dict()
+    old_params_dict = entry.data.get(CONF_CONNECTION_PARAMETERS)
+    await discovered.disconnect()
+    if not _connection_method_changed(old_params_dict, new_params):
+        # Same transport: the device is just unreachable or busy right now.
+        raise not_ready from original_error
+
+    _LOGGER.warning(
+        "%s (%s) changed its connection method from %s to %s; updating the entry",
+        entry.title,
+        host,
+        old_params_dict,
+        new_params_dict,
+    )
+    data = {
+        k: v
+        for k, v in entry.data.items()
+        if k not in (CONF_CREDENTIALS_HASH, CONF_AES_KEYS)
+    }
+    data[CONF_CONNECTION_PARAMETERS] = new_params_dict
+    hass.config_entries.async_update_entry(entry, data=data)
+
+    creds = credentials or _credentials_from_tpap_hash(config.credentials_hash)
+    if creds is None:
+        raise ConfigEntryAuthFailed(
+            translation_domain=DOMAIN,
+            translation_key="device_authentication",
+            translation_placeholders={
+                "func": "connect",
+                "exc": (
+                    f"device switched to {new_params.encryption_type.value}; "
+                    "re-enter your TP-Link account to reconnect"
+                ),
+            },
+        ) from original_error
+
+    config.connection_type = new_params
+    config.credentials = creds
+    config.credentials_hash = None
+    config.aes_keys = None
+    config.http_client = (
+        create_async_tplink_clientsession(hass) if config.uses_http else None
+    )
+    try:
+        device = await Device.connect(config=config)
+    except AuthenticationError as ex:
+        raise ConfigEntryAuthFailed(
+            translation_domain=DOMAIN,
+            translation_key="device_authentication",
+            translation_placeholders={"func": "connect", "exc": str(ex)},
+        ) from ex
+    except KasaException as ex:
+        raise ConfigEntryNotReady(
+            translation_domain=DOMAIN,
+            translation_key="device_error",
+            translation_placeholders={"func": "connect", "exc": str(ex)},
+        ) from ex
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_USES_HTTP: config.uses_http}
+    )
+    _LOGGER.warning("%s (%s) reconnected after self-repair", entry.title, host)
+    return device
 
 
 @callback
@@ -297,14 +444,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: TPLinkConfigEntry) -> No
             },
         ) from ex
     except KasaException as ex:
-        raise ConfigEntryNotReady(
-            translation_domain=DOMAIN,
-            translation_key="device_error",
-            translation_placeholders={
-                "func": "connect",
-                "exc": str(ex),
-            },
-        ) from ex
+        # Before giving up, check whether a firmware update moved the device
+        # to a different transport (e.g. KLAP -> TPAP) and repair the entry.
+        device = await _async_self_repair_connection(
+            hass, entry, config, credentials, ex
+        )
 
     device_credentials_hash = device.credentials_hash
 
