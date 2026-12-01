@@ -213,9 +213,12 @@ async def _async_self_repair_connection(
             translation_key="device_error",
             translation_placeholders={"func": "connect", "exc": str(ex)},
         ) from ex
-    hass.config_entries.async_update_entry(
-        entry, data={**entry.data, CONF_USES_HTTP: config.uses_http}
-    )
+    repaired: dict[str, Any] = {**entry.data, CONF_USES_HTTP: config.uses_http}
+    # Persist the login for the new transport, otherwise the next restart has
+    # no credentials and asks for reauthentication.
+    if device.credentials_hash:
+        repaired[CONF_CREDENTIALS_HASH] = device.credentials_hash
+    hass.config_entries.async_update_entry(entry, data=repaired)
     _LOGGER.warning("%s (%s) reconnected after self-repair", entry.title, host)
     return device
 
@@ -456,7 +459,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: TPLinkConfigEntry) -> No
     # because if they were wrong we would have failed to connect.
     # Discovery will update those if necessary.
     updates: dict[str, Any] = {}
-    if device_credentials_hash and device_credentials_hash != entry_credentials_hash:
+    # Compare with the entry as it is now: self-repair may have changed it.
+    if device_credentials_hash and device_credentials_hash != entry.data.get(
+        CONF_CREDENTIALS_HASH
+    ):
         updates[CONF_CREDENTIALS_HASH] = device_credentials_hash
     if entry_aes_keys != device.config.aes_keys:
         updates[CONF_AES_KEYS] = device.config.aes_keys
